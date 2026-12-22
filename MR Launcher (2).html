@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MR Launcher</title>
+<meta name="claude:search" content="A mixed reality launcher over the live camera, with a Bubble Pop game played by hand and a YouTube tile. Optional split view for cardboard VR headsets.">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font:16px system-ui,sans-serif;color-scheme:dark}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:manipulation}
+button{font:inherit;padding:.6rem 1rem;border-radius:999px;border:0;background:#fffd;color:#111}
+#bar{position:fixed;left:0;right:0;bottom:env(safe-area-inset-bottom,0px);display:flex;gap:.5rem;justify-content:center;flex-wrap:wrap;padding:.6rem}
+#msg{position:fixed;top:env(safe-area-inset-top,0px);left:0;right:0;text-align:center;margin:.5rem;text-shadow:0 0 4px #000;font-size:.85rem;pointer-events:none}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<p id="msg" role="status">Tap Start camera.</p>
+<div id="bar">
+<button id="start">Start camera</button>
+<button id="torch">Flashlight: off</button>
+<button id="center">Recenter</button>
+<button id="cal">Calibrate hand</button>
+<button id="split">Split view: off</button>
+<button id="home" hidden>Home</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const c=$('c'),g=c.getContext('2d'),scene=document.createElement('canvas'),x=scene.getContext('2d');
+const small=document.createElement('canvas'),sx=small.getContext('2d',{willReadFrequently:true});
+const v=document.createElement('video');v.muted=true;v.playsInline=true;
+let split=false,mode='home',bubbles=[],score=0,hand=null,hw=160,hh=90,dwell=0,over=null,last=0,frame=0,skin=null,miss=0,age=99;
+
+function looksLikeHand(s,w,h){
+  const t=new Float32Array(w*h);
+  for(const p of s)t[p]=999;
+  let R=0,cx=0,cy=0;
+  for(let y=0;y<h;y++)for(let a=0;a<w;a++){
+    const p=y*w+a;if(!t[p])continue;
+    t[p]=a&&y&&a<w-1?Math.min(t[p],t[p-1]+1,t[p-w]+1,t[p-w-1]+1.4,t[p-w+1]+1.4):1;
+  }
+  for(let y=h-1;y>=0;y--)for(let a=w-1;a>=0;a--){
+    const p=y*w+a;if(!t[p])continue;
+    t[p]=a&&y<h-1&&a<w-1?Math.min(t[p],t[p+1]+1,t[p+w]+1,t[p+w+1]+1.4,t[p+w-1]+1.4):1;
+    if(t[p]>R){R=t[p];cx=a;cy=y}
+  }
+  if(R<4)return false;
+  return [1.5,1.8,2.1].filter(k=>{
+    const ring=[];
+    for(let i=0;i<180;i++){
+      const a=Math.round(cx+Math.cos(i*Math.PI/90)*R*k),b=Math.round(cy+Math.sin(i*Math.PI/90)*R*k);
+      ring.push(a>=0&&a<w&&b>=0&&b<h&&s.has(b*w+a));
+    }
+    const gap=ring.indexOf(false);if(gap<0)return false;
+    let len=0,f=0;
+    for(let i=1;i<=180;i++){
+      if(ring[(gap+i)%180])len++;
+      else{if(len>=2&&len<=16)f++;len=0}
+    }
+    return f>=3&&f<=6;
+  }).length>=1;
+}
+function findHand(){
+  const w=hw,h=hh,n=w*h;
+  sx.drawImage(scene,0,0,w,h);
+  const d=sx.getImageData(0,0,w,h).data,m=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const r=d[i*4],gr=d[i*4+1],b=d[i*4+2];
+    const Y=.299*r+.587*gr+.114*b,cb=128-.169*r-.331*gr+.5*b,cr=128+.5*r-.419*gr-.081*b;
+    m[i]=(skin?Y>skin.y*.4&&Y<skin.y*1.8&&Math.abs(cb-skin.cb)<13&&Math.abs(cr-skin.cr)<13:Y>40&&cb>77&&cb<127&&cr>135&&cr<173)?1:0;
+  }
+  let found=[],shaped=false;
+  for(let i=0;i<n;i++){
+    if(!m[i])continue;
+    const blob=[i];m[i]=0;
+    for(let k=0;k<blob.length;k++){
+      const p=blob[k],col=p%w;
+      for(const q of [col?p-1:-1,col<w-1?p+1:-1,p-w,p+w])if(q>=0&&q<n&&m[q]){m[q]=0;blob.push(q)}
+    }
+    if(blob.length>n*.02&&blob.length<n*.4){
+      const s=new Set(blob),ok=looksLikeHand(s,w,h);
+      const same=hand&&age<15&&blob.filter(p=>hand.has(p)).length>blob.length*.35;
+      if(ok||same){found.push(blob);shaped=shaped||ok}
+    }
+  }
+  age=shaped?0:age+1;
+  const two=found.sort((a,b)=>b.length-a.length).slice(0,2).flat();
+  return two.length?new Set(two):null;
+}
+const touches=(px,py)=>(ptr&&ptr.fire&&Math.hypot(px-ptr.x,py-ptr.y)<scene.width*.02)||hand&&hand.has(Math.floor(py/scene.height*hh)*hw+Math.floor(px/scene.width*hw));
+
+const flow=document.createElement('canvas'),fx=flow.getContext('2d',{willReadFrequently:true});
+flow.width=96;
+let ref=null,ox=0,oy=0,ax=0,ay=0;
+function track(){
+  const w=96,h=Math.round(w*scene.height/scene.width);
+  if(flow.height!==h){flow.height=h;ref=null}
+  fx.drawImage(scene,0,0,w,h);
+  const d=fx.getImageData(0,0,w,h).data,cur=new Float32Array(w*h);
+  for(let i=0;i<w*h;i++)cur[i]=d[i*4]+d[i*4+1]+d[i*4+2];
+  if(!ref){ref=cur;ax=ay=0;return[0,0]}
+  const xs=[],ys=[],R=8,B=12;
+  for(const u of [.2,.5,.8])for(const q of [.2,.5,.8]){
+    const x0=Math.round(u*w-B/2),y0=Math.round(q*h-B/2);
+    if(x0<R||y0<R||x0+B+R>w||y0+B+R>h)continue;
+    let mean=0,tex=0;
+    for(let j=0;j<B;j++)for(let i=0;i<B;i++)mean+=ref[(y0+j)*w+x0+i]/(B*B);
+    for(let j=0;j<B;j++)for(let i=0;i<B;i++)tex+=Math.abs(ref[(y0+j)*w+x0+i]-mean)/(B*B);
+    if(tex<12)continue;
+    const sad=(a,b)=>{let t=0;for(let j=0;j<B;j++)for(let i=0;i<B;i++)t+=Math.abs(ref[(y0+j)*w+x0+i]-cur[(y0+b+j)*w+x0+a+i]);return t};
+    let best=Infinity,bx=0,by=0;
+    for(let b=-R;b<=R;b++)for(let a=-R;a<=R;a++){const t=sad(a,b);if(t<best){best=t;bx=a;by=b}}
+    if(Math.abs(bx)===R||Math.abs(by)===R)continue;
+    const sub=(l,r)=>l+r>2*best?(l-r)/(2*(l+r-2*best)):0;
+    xs.push(bx+sub(sad(bx-1,by),sad(bx+1,by)));ys.push(by+sub(sad(bx,by-1),sad(bx,by+1)));
+  }
+  if(xs.length<3){ref=cur;ax=ay=0;return[0,0]}
+  const mid=l=>l.sort((a,b)=>a-b)[l.length>>1],sx0=mid(xs),sy0=mid(ys);
+  const k=scene.width/w,out=[(sx0-ax)*k,(sy0-ay)*k];
+  ax=sx0;ay=sy0;
+  if(Math.hypot(sx0,sy0)>3){ref=cur;ax=ay=0}
+  return out;
+}
+let grab=null,lost=0;
+function findRing(){
+  if(!hand)return null;
+  const w=hw,h=hh,seen=new Uint8Array(w*h);
+  const fill=start=>{
+    const l=[start];seen[start]=1;
+    for(let k=0;k<l.length;k++){const p=l[k],col=p%w;
+      for(const q of [col?p-1:-1,col<w-1?p+1:-1,p-w,p+w])if(q>=0&&q<w*h&&!seen[q]&&!hand.has(q)){seen[q]=1;l.push(q)}}
+    return l;
+  };
+  for(let p=0;p<w*h;p++)if((p<w||p>=w*h-w||p%w===0||p%w===w-1)&&!seen[p]&&!hand.has(p))fill(p);
+  for(let p=0;p<w*h;p++){
+    if(seen[p]||hand.has(p))continue;
+    const l=fill(p);
+    if(l.length>=8&&l.length<w*h*.08)return{x:l.reduce((t,q)=>t+q%w,0)/l.length*scene.width/w,y:l.reduce((t,q)=>t+(q/w|0),0)/l.length*scene.height/h};
+  }
+  return null;
+}
+function drag(){
+  const r=findRing();
+  if(r){
+    if(grab){ox+=r.x-grab.x;oy+=r.y-grab.y}
+    grab=r;lost=0;
+  }else if(grab&&++lost>4)grab=null;
+}
+let fruits=[],blades=[];
+function hilts(){
+  const aim=ptr?[{x:ptr.x,y:ptr.y}]:[];
+  if(!hand)return aim;
+  const left=new Set(hand),out=[];
+  for(const start of hand){
+    if(!left.delete(start))continue;
+    const l=[start];
+    for(let k=0;k<l.length;k++)for(const q of [l[k]-1,l[k]+1,l[k]-hw,l[k]+hw])if(left.delete(q))l.push(q);
+    if(l.length>40)out.push({x:l.reduce((t,p)=>t+p%hw,0)/l.length*scene.width/hw,y:l.reduce((t,p)=>t+(p/hw|0),0)/l.length*scene.height/hh});
+  }
+  return out.concat(aim);
+}
+function slice(dt,W,H,u){
+  if(fruits.filter(f=>!f.cut).length<4&&Math.random()<dt*1.2)fruits.push({x:W*(.2+Math.random()*.6),y:H+u*.1,vx:(Math.random()-.5)*W*.15,vy:-H*(1.05+Math.random()*.2),r:u*.09,e:['🍉','🍎','🍊','🍍','🍓'][Math.random()*5|0],cut:0});
+  const now=hilts().map(h=>{
+    const lean=h.x<W/2?.35:-.35,tip={x:h.x+Math.sin(lean)*u*.45,y:h.y-Math.cos(lean)*u*.45};
+    const old=blades.find(b=>Math.hypot(b.x-h.x,b.y-h.y)<u*.4);
+    return{...h,tip,speed:old?Math.hypot(h.x-old.x,h.y-old.y):0};
+  });
+  for(const f of fruits){
+    f.vy+=H*.7*dt;f.x+=f.vx*dt;f.y+=f.vy*dt;
+    x.font=f.r*2+'px system-ui';x.textAlign='center';x.textBaseline='middle';x.fillStyle='#fff';
+    if(f.cut){
+      f.cut+=dt;
+      for(const side of [-1,1]){x.save();x.translate(f.x+side*f.cut*u*.25,f.y);x.rotate(side*f.cut*2);x.beginPath();x.rect(side<0?-f.r*1.5:0,-f.r*1.5,f.r*1.5,f.r*3);x.clip();x.fillText(f.e,0,0);x.restore()}
+      continue;
+    }
+    x.fillText(f.e,f.x,f.y);
+    if(f.y<H&&now.some(b=>b.speed>u*.01&&[0,.2,.4,.6,.8,1].some(t=>Math.hypot(b.x+(b.tip.x-b.x)*t-f.x,b.y+(b.tip.y-b.y)*t-f.y)<f.r))){f.cut=.01;score++;navigator.vibrate?.(20)}
+  }
+  fruits=fruits.filter(f=>f.y<H+u*.3&&f.cut<1);
+  x.lineCap='round';
+  for(const b of now){
+    const at=t=>[b.x+(b.tip.x-b.x)*t,b.y+(b.tip.y-b.y)*t];
+    for(const [a,z,w,col] of [[-.15,.18,.035,'#321'],[.18,.22,.07,'#da3'],[.22,1,.022,'#dde'],[.25,.97,.006,'#fff']]){
+      x.strokeStyle=col;x.lineWidth=u*w;x.beginPath();x.moveTo(...at(a));x.lineTo(...at(z));x.stroke();
+    }
+  }
+  x.lineCap='butt';
+  blades=now;
+}
+let ptr=null,held=[];
+let rod=null,gone=0,vx=0,vy=0;
+function findPad(){
+  const w=hw,h=hh,n=w*h;
+  sx.drawImage(scene,0,0,w,h);
+  const d=sx.getImageData(0,0,w,h).data,m=new Uint8Array(n);
+  for(let i=0;i<n;i++){const r=d[i*4],gr=d[i*4+1],b=d[i*4+2];m[i]=r<170&&b-r>40&&gr-r>18?1:0}
+  let best=null,top=0;
+  for(let i=0;i<n;i++){
+    if(!m[i])continue;
+    const l=[i];m[i]=0;
+    for(let k=0;k<l.length;k++){const p=l[k],col=p%w;
+      for(const q of [col?p-1:-1,col<w-1?p+1:-1,p-w,p+w])if(q>=0&&q<n&&m[q]){m[q]=0;l.push(q)}}
+    if(l.length<n*.008)continue;
+    const low=l.some(p=>p>n*.6);
+    const score=l.length*(low?3:1);
+    if(score>top){top=score;best=l}
+  }
+  if(!best){gone++;if(rod){rod.x+=vx;rod.y+=vy;vx*=.7;vy*=.7}return}
+  const back=gone>0;gone=0;
+  let cx=0,cy=0,a=0,b=0,c2=0;
+  for(const p of best){cx+=p%w/best.length;cy+=(p/w|0)/best.length}
+  for(const p of best){const u=p%w-cx,v=(p/w|0)-cy;a+=u*u;b+=u*v;c2+=v*v}
+  const t=.5*Math.atan2(2*b,a-c2);
+  let ux=Math.cos(t),uy=Math.sin(t);
+  if(uy>0){ux=-ux;uy=-uy}
+  let far=0;
+  for(const p of best)far=Math.max(far,(p%w-cx)*ux+((p/w|0)-cy)*uy);
+  const k=scene.width/w,now={x:(cx+ux*far)*k,y:(cy+uy*far)*k,ux,uy};
+  if(rod&&!back)for(const key in now)now[key]=rod[key]*.5+now[key]*.5;
+  vx=rod&&!back?now.x-rod.x:0;vy=rod&&!back?now.y-rod.y:0;
+  rod=now;
+}
+function pad(dt){
+  const p=[...(navigator.getGamepads?.()||[])].find(Boolean);
+  if(!p){ptr=null;return}
+  const W=scene.width,H=scene.height;
+  if(!ptr)ptr={x:W/2,y:H/2};
+  const px=ptr.x,py=ptr.y;
+  const stick=i=>Math.abs(p.axes[i]||0)>.15?p.axes[i]:0;
+  const mx=(stick(2)||stick(0))*W*.8*dt,my=(stick(3)||stick(1))*W*.8*dt;
+  ptr.x=Math.max(0,Math.min(W,ptr.x+mx));ptr.y=Math.max(0,Math.min(H,ptr.y+my));
+  if(rod){ptr.x=rod.x+rod.ux*H*.4;ptr.y=rod.y+rod.uy*H*.4}
+  const down=p.buttons.map(b=>b.pressed),press=i=>down[i]&&!held[i];
+  ptr.fire=down[7]||down[0];
+  if(down[5]){ox+=ptr.x-px;oy+=ptr.y-py}
+  if(press(7)||press(0)){
+    const t=tiles().find(t=>ptr.x>=t.x&&ptr.x<=t.x+t.w&&ptr.y>=t.y&&ptr.y<=t.y+t.h);
+    if(t)pick(t.id,false);
+  }
+  if(press(1)||press(9))setMode('home');
+  if(press(3)){ox=oy=0;ref=null}
+  held=down;
+}
+function tiles(){
+  const W=scene.width,H=scene.height,s=Math.min(W*.26,H*.35);
+  if(mode!=='home')return [{id:'home',label:'Home',x:W/2-s/2+ox,y:8+oy,w:s,h:s*.4}];
+  return [{id:'game',label:'🫧 Bubble Pop',x:W*.2-s/2+ox,y:H/2-s/2+oy,w:s,h:s},
+          {id:'yt',label:'▶ YouTube',x:W*.8-s/2+ox,y:H/2-s/2+oy,w:s,h:s},
+          {id:'ninja',label:'🗡️ Fruit Slice',x:W/2-s/2+ox,y:H/2-s/2+oy,w:s,h:s}];
+}
+function setMode(m){mode=m;bubbles=[];fruits=[];blades=[];score=0;dwell=0;over=null;$('home').hidden=m==='home'}
+function pick(id,tapped){
+  if(id!=='yt')return setMode(id);
+  if(tapped)window.open('https://www.youtube.com','_blank','noopener');
+  else $('msg').textContent='Tap the YouTube tile to open it.';
+}
+function bubble(b){
+  const f=x.createRadialGradient(b.x-b.r*.3,b.y-b.r*.3,b.r*.1,b.x,b.y,b.r);
+  f.addColorStop(0,'#fff9');f.addColorStop(.4,'#4bf4');f.addColorStop(1,'#18fc');
+  x.fillStyle=f;x.strokeStyle='#bef';x.lineWidth=2;
+  x.beginPath();x.arc(b.x,b.y,b.r,0,7);x.fill();x.stroke();
+}
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  const dpr=Math.min(devicePixelRatio||1,1.5),cw=Math.round(innerWidth*dpr),ch=Math.round(innerHeight*dpr);
+  if(c.width!==cw||c.height!==ch){c.width=cw;c.height=ch}
+  const W=split?Math.floor(cw/2):cw,H=ch;
+  if(scene.width!==W||scene.height!==H){scene.width=W;scene.height=H;hh=Math.max(1,Math.round(hw*H/W));small.width=hw;small.height=hh;hand=null;bubbles=[]}
+  x.fillStyle='#000';x.fillRect(0,0,W,H);
+  if(v.videoWidth){
+    const k=Math.max(W/v.videoWidth,H/v.videoHeight);
+    x.drawImage(v,(W-v.videoWidth*k)/2,(H-v.videoHeight*k)/2,v.videoWidth*k,v.videoHeight*k);
+    const [mx,my]=track();if(rod&&gone){rod.x+=mx;rod.y+=my}if(!grab){ox+=mx;oy+=my}
+    if(frame++%2===0){const f=findHand();if(f){hand=f;miss=0}else if(++miss>6)hand=null;drag()}
+    if(ptr)findPad();else rod=null;
+  }
+  if(hand){
+    x.fillStyle='#0f8';
+    for(const p of hand){const a=p%hw,y=p/hw|0;
+      if(!hand.has(p-1)||!hand.has(p+1)||!hand.has(p-hw)||!hand.has(p+hw))x.fillRect(a*W/hw,y*H/hh,W/hw,H/hh)}
+  }
+  const u=Math.min(W,H);
+  if(mode==='game'){
+    if(bubbles.length<6&&Math.random()<dt*1.5){const r=u*(.06+Math.random()*.05);bubbles.push({x:r+Math.random()*(W-2*r),y:H+r,r,s:u*(.08+Math.random()*.1),pop:0})}
+    for(const b of bubbles){{b.pop+=dt*4;x.strokeStyle='#bef';x.lineWidth=3;x.beginPath();
+        for(let i=0;i<8;i++){const a=i*.785,d=b.r*(.6+b.pop);x.moveTo(b.x+Math.cos(a)*d,b.y+Math.sin(a)*d);x.lineTo(b.x+Math.cos(a)*(d+8),b.y+Math.sin(a)*(d+8))}
+        x.stroke();continue}
+      b.y-=b.s*dt;bubble(b);
+      if([[0,0],[.7,0],[-.7,0],[0,.7],[0,-.7]].some(([i,j])=>touches(b.x+i*b.r,b.y+j*b.r))){b.pop=.01;score++;navigator.vibrate?.(20)}
+    }
+    bubbles=bubbles.filter(b=>b.pop<1&&b.y>-b.r);
+  }
+  if(mode==='ninja')slice(dt,W,H,u);
+  const list=tiles(),hit=list.find(t=>[.3,.5,.7].some(i=>touches(t.x+t.w*i,t.y+t.h/2)));
+  if(hit?.id!==over){over=hit?.id;dwell=0}else if(over)dwell+=dt;
+  if(grab)dwell=0;
+  x.textAlign='center';x.textBaseline='middle';
+  for(const t of list){
+    x.fillStyle='#124c';x.fillRect(t.x,t.y,t.w,t.h);
+    if(t.id===over){x.fillStyle='#0f88';x.fillRect(t.x,t.y,t.w*Math.min(dwell,1),t.h)}
+    x.fillStyle='#fff';x.font=`600 ${t.w*.12}px system-ui`;x.fillText(t.label,t.x+t.w/2,t.y+t.h/2);
+  }
+  if(mode!=='home'){x.font=`600 ${u*.07}px system-ui`;x.fillText((mode==='ninja'?'Sliced: ':'Popped: ')+score,W/2,H*.82)}
+  if(over&&dwell>=1){dwell=-2;pick(over,false)}
+  pad(dt);
+  if(ptr){
+    x.strokeStyle=ptr.fire?'#fff':rod&&gone?'#fa0':'#4cf';x.lineWidth=4;
+    x.beginPath();x.moveTo(rod?rod.x:W*.75,rod?rod.y:H);x.lineTo(ptr.x,ptr.y);x.stroke();
+    x.beginPath();x.arc(ptr.x,ptr.y,9,0,7);x.stroke();
+  }
+  g.drawImage(scene,0,0);
+  if(split){g.drawImage(scene,cw-W,0);g.fillStyle='#000';g.fillRect(W-2,0,4,H)}
+}
+c.onclick=e=>{
+  const px=(e.clientX*c.width/innerWidth)%scene.width,py=e.clientY*c.height/innerHeight;
+  const t=tiles().find(t=>px>=t.x&&px<=t.x+t.w&&py>=t.y&&py<=t.y+t.h);
+  if(t)pick(t.id,true);
+};
+$('split').onclick=()=>{split=!split;$('split').textContent='Split view: '+(split?'on':'off');if(split)document.documentElement.requestFullscreen?.().catch(()=>{})};
+$('cal').onclick=()=>{
+  if(!v.videoWidth){$('msg').textContent='Start the camera first.';return}
+  $('msg').textContent='Cover the middle of the view with your palm. Sampling in 3 seconds.';
+  setTimeout(()=>{
+    const s=Math.min(v.videoWidth,v.videoHeight)*.15;
+    sx.drawImage(v,(v.videoWidth-s)/2,(v.videoHeight-s)/2,s,s,0,0,20,20);
+    const d=sx.getImageData(0,0,20,20).data;
+    let y=0,cb=0,cr=0;
+    for(let i=0;i<1600;i+=4){
+      const r=d[i],gr=d[i+1],b=d[i+2];
+      y+=.299*r+.587*gr+.114*b;cb+=128-.169*r-.331*gr+.5*b;cr+=128+.5*r-.419*gr-.081*b;
+    }
+    skin={y:y/400,cb:cb/400,cr:cr/400};
+    $('msg').textContent='Calibrated. Recalibrate if the lighting changes.';
+  },3000);
+};
+$('center').onclick=()=>{ox=oy=0;ref=null};
+let lit=false;
+$('torch').onclick=async()=>{
+  const t=v.srcObject?.getVideoTracks()[0];
+  if(!t){$('msg').textContent='Start the camera first.';return}
+  try{
+    if(!t.getCapabilities?.().torch)throw 0;
+    await t.applyConstraints({advanced:[{torch:!lit}]});
+    lit=!lit;$('torch').textContent='Flashlight: '+(lit?'on':'off');
+  }catch(e){$('msg').textContent='This browser or camera does not allow flashlight control.'}
+};
+$('home').onclick=()=>setMode('home');
+$('start').onclick=async()=>{
+  try{
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    await v.play();
+    $('start').hidden=true;$('msg').textContent='Hold an open hand over a tile, or tap it.';
+  }catch(e){
+    $('msg').textContent='Camera unavailable. If the page reloaded, tap again. In the Claude app, open this link in your browser.';
+  }
+};
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
